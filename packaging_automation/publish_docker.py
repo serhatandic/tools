@@ -8,7 +8,7 @@ import pathlib2
 from parameters_validation import validate_parameters
 
 from .common_tool_methods import remove_prefix, get_current_branch, is_tag_on_branch
-from .common_validations import is_tag
+from .common_validations import is_tag, parse_citus_source_tag
 
 BASE_PATH = pathlib2.Path(__file__).parents[1]
 
@@ -17,6 +17,7 @@ class GithubPipelineTriggerType(Enum):
     push = 1
     schedule = 2
     workflow_dispatch = 3
+    workflow_call = 4
 
 
 class GithubTriggerEventSource(Enum):
@@ -130,8 +131,13 @@ def regular_images_to_be_built(
 def decode_triggering_event_info(
     github_ref: str,
 ) -> Tuple[GithubTriggerEventSource, str]:
-    parts = github_ref.split("/")
-    if len(parts) != 3 or parts[1] not in ("tags", "heads"):
+    parts = github_ref.split("/", 2)
+    if (
+        len(parts) != 3
+        or parts[0] != "refs"
+        or parts[1] not in ("tags", "heads")
+        or not parts[2]
+    ):
         raise ValueError(
             "github ref should be like one of the following two formats: "
             "refs/heads/{branch_name}, refs/tags/{tag_name}"
@@ -166,6 +172,36 @@ def publish_docker_image_on_push(
             publish_tagged_docker_images(
                 regular_image_type, resource_name, will_image_be_published
             )
+
+
+def _require_stable_release_tag(tag_name: str, field_name: str) -> str:
+    parsed = parse_citus_source_tag(tag_name)
+    if parsed.prerelease is not None:
+        raise ValueError(
+            f"{field_name} must be a stable release tag like v15.1.0, "
+            f"got '{tag_name}'."
+        )
+    return tag_name
+
+
+def _require_tag_ref_for_workflow_call(github_ref: str) -> str:
+    triggering_event_info, resource_name = decode_triggering_event_info(github_ref)
+    if triggering_event_info != GithubTriggerEventSource.tag_push:
+        raise ValueError(
+            "workflow_call requires a tag ref (refs/tags/<tag>), "
+            f"got '{github_ref}'."
+        )
+    return _require_stable_release_tag(resource_name, "github_ref tag")
+
+
+def publish_docker_image_on_workflow_call(
+    docker_image_type: DockerImageType, github_ref: str, will_image_be_published: bool
+):
+    tag_name = _require_tag_ref_for_workflow_call(github_ref)
+    for regular_image_type in regular_images_to_be_built(docker_image_type):
+        publish_tagged_docker_images(
+            regular_image_type, tag_name, will_image_be_published
+        )
 
 
 def publish_docker_image_on_schedule(
@@ -290,16 +326,24 @@ def validate_and_extract_manual_exec_params(
     manual_trigger_type_param: str, tag_name_param: str
 ) -> ManualTriggerType:
     try:
-        manual_trigger_type_param = ManualTriggerType[manual_trigger_type_param]
+        manual_trigger_type = ManualTriggerType[manual_trigger_type_param]
     except KeyError:
         raise ValueError(
             f"manual_trigger_type parameter is invalid. "
             f"Valid ones are {','.join([d.name for d in ManualTriggerType])}."
         ) from KeyError
 
-    is_tag(tag_name_param)
+    if manual_trigger_type == ManualTriggerType.tags:
+        if not tag_name_param:
+            raise ValueError("tag_name is required when manual_trigger_type is 'tags'.")
+        _require_stable_release_tag(tag_name_param, "tag_name")
+    elif tag_name_param:
+        raise ValueError(
+            f"tag_name must not be set when manual_trigger_type is "
+            f"'{manual_trigger_type.name}'."
+        )
 
-    return manual_trigger_type_param
+    return manual_trigger_type
 
 
 def get_image_publish_status(github_ref: str, is_test: bool):
@@ -318,7 +362,7 @@ def get_image_publish_status(github_ref: str, is_test: bool):
     return True
 
 
-if __name__ == "__main__":
+def parse_arguments(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--github_ref", required=True)
     parser.add_argument(
@@ -332,19 +376,27 @@ if __name__ == "__main__":
     )
     parser.add_argument("--image_type", choices=[e.name for e in DockerImageType])
     parser.add_argument("--is_test", action="store_true")
-    args = parser.parse_args()
+    return parser.parse_args(argv)
 
+
+def main(argv=None):
+    args = parse_arguments(argv)
     pipeline_trigger_type, image_type = validate_and_extract_general_parameters(
         args.image_type, args.pipeline_trigger_type
     )
     if args.is_test:
         print("Script is working in test mode. Images will not be published")
 
-    publish_status = get_image_publish_status(args.github_ref, args.is_test)
+    manual_trigger_type = None
     if pipeline_trigger_type == GithubPipelineTriggerType.workflow_dispatch:
         manual_trigger_type = validate_and_extract_manual_exec_params(
             args.manual_trigger_type, args.tag_name
         )
+    elif pipeline_trigger_type == GithubPipelineTriggerType.workflow_call:
+        _require_tag_ref_for_workflow_call(args.github_ref)
+
+    publish_status = get_image_publish_status(args.github_ref, args.is_test)
+    if pipeline_trigger_type == GithubPipelineTriggerType.workflow_dispatch:
         publish_docker_image_manually(
             manual_trigger_type_param=manual_trigger_type,
             will_image_be_published=publish_status,
@@ -353,5 +405,13 @@ if __name__ == "__main__":
         )
     elif pipeline_trigger_type == GithubPipelineTriggerType.push:
         publish_docker_image_on_push(image_type, args.github_ref, publish_status)
+    elif pipeline_trigger_type == GithubPipelineTriggerType.workflow_call:
+        publish_docker_image_on_workflow_call(
+            image_type, args.github_ref, publish_status
+        )
     else:
         publish_docker_image_on_schedule(image_type, publish_status)
+
+
+if __name__ == "__main__":
+    main()
